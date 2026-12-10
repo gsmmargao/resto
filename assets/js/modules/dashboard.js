@@ -93,35 +93,56 @@ export async function renderDashboard(root) {
 
   // AUTO-DELETE EMPTY TAKEAWAYS (5 Minute Grace Period)
   setInterval(async () => {
-      const now = new Date();
-      const tables = window.store.state.tables || [];
-      const openOrders = window.store.state.openOrders || [];
+        const now = new Date();
+        const tables = window.store.state.tables || [];
+        const openOrders = window.store.state.openOrders || [];
 
-      const emptyTakeaways = tables.filter(t => {
-          if (!t.is_takeaway) return false;
-          if (openOrders.some(o => o.table_id === t.id)) return false;
-          if (!t.created_at) return false;
-          const ageInMinutes = (now - new Date(t.created_at)) / 1000 / 60;
-          return ageInMinutes > 5; // 5 minutes
-      });
+        // Find ghost takeaways
+        const ghostTakeaways = tables.filter(t => {
+            if (!t.is_takeaway) return false;
+            if (!t.created_at) return false;
+            
+            const ageInMinutes = (now - new Date(t.created_at)) / 1000 / 60;
+            if (ageInMinutes < 15) return false; // 15 min grace period for waiters
 
-      if (emptyTakeaways.length > 0) {
-          console.log(`[Cleanup] Auto-deleting ${emptyTakeaways.length} empty takeaways...`);
-          for (const t of emptyTakeaways) {
-              await supabase.from('dining_tables').delete().eq('id', t.id);
-              // If the deleted table is currently active in the cart, clear it
-              if (window.store.state.cart && window.store.state.cart.tableId === t.id) {
-                  window.store.state.cart.tableId = null;
-                  window.store.state.cart.orderId = null;
-                  window.store.state.cart.items = [];
-                  window.dispatchEvent(new CustomEvent('cart:changed'));
-              }
-          }
-          await loadTables();
-          const root = document.getElementById('app-view');
-          if (root && typeof renderTables === 'function') renderTables(root);
-      }
-  }, 15000); // Check every 15 seconds
+            const order = openOrders.find(o => o.table_id === t.id);
+            
+            // Rule 1: Table exists but has NO order
+            if (!order) return true;
+
+            // Rule 2: Order exists but is empty (₹0.00) and older than 15 mins
+            if (Number(order.grand_total || 0) === 0) return true;
+
+            // Rule 3: Order is billed but stuck for over 1 hour
+            if (order.status === 'billed' && ageInMinutes > 60) return true;
+
+            return false;
+        });
+
+        if (ghostTakeaways.length > 0) {
+            console.log(`[Auto-Cleanup] Found ${ghostTakeaways.length} ghost takeaways. Deleting...`);
+            for (const t of ghostTakeaways) {
+                const order = openOrders.find(o => o.table_id === t.id);
+                if (order) {
+                    await supabase.from('order_items').delete().eq('order_id', order.id);
+                    await supabase.from('kots').delete().eq('order_id', order.id);
+                    await supabase.from('orders').delete().eq('id', order.id);
+                }
+                await supabase.from('dining_tables').delete().eq('id', t.id);
+                
+                // Remove from local memory
+                window.store.state.tables = window.store.state.tables.filter(x => x.id !== t.id);
+                window.store.state.openOrders = window.store.state.openOrders.filter(o => o.table_id !== t.id);
+            }
+            
+            // Refresh the floor plan UI
+            const root = document.getElementById('app-view');
+            if (root && typeof renderTables === 'function') {
+                await refreshOpenOrders();
+                renderTables(root);
+            }
+        }
+    }, 15000);, 15000); // Check every 15 seconds
 }
 
 async function refreshOpenOrders() {
@@ -277,16 +298,10 @@ window.addEventListener('floorplan:reload', async () => {
 function renderTables(root) {
   renderTablesView(root, async (table, openOrder) => {
     if (openOrder) {
-      if (openOrder.status === 'billed') {
-          // Open cart normally so items can be added
-          await openOrderIntoCart(openOrder.id, openOrder.order_number);
-      } else {
-          // Call our custom 4-option modal from tables.js
-          openTableActionModal(table, openOrder, async (t, o, action) => {
-            // This callback is triggered when user clicks "Take Order" or "Generate Bill"
-            await openOrderIntoCart(o.id, o.order_number, action);
-          });
-      }
+      // ALWAYS show the action modal (allows Take Order, View Bill, or Force Delete)
+      openTableActionModal(table, openOrder, async (t, o, action) => {
+        await openOrderIntoCart(o.id, o.order_number, action);
+      });
     } else {
       const ok = await confirmDialog(`Start a new order at table ${table.name}?`, 'New order');
       if (ok) {

@@ -180,13 +180,22 @@ function buildCard(table, openOrder, onPickTable) {
 
                   if (newTable) {
                       newTable.name = name;
-                    if (window.store?.state?.cart) { window.store.state.cart.orderType = 'takeaway'; window.store.state.cart.tableId = newTable.id; window.store.state.cart.tableName = name; } // Override the DB name for the UI
-                      // 3. Add to state and open
+                      if (window.store?.state?.cart) { window.store.state.cart.orderType = 'takeaway'; window.store.state.cart.tableId = newTable.id; window.store.state.cart.tableName = name; }
                       const currentTables = window.store.state.tables || [];
                       window.store.set('tables', [...currentTables, newTable]);
                       
-                      if (typeof onPickTable === 'function') {
-                          onPickTable(newTable, null);
+                      try {
+                          if (typeof onPickTable === 'function') {
+                              onPickTable(newTable, null);
+                          }
+                      } catch (navError) {
+                          console.error("Failed to navigate to POS, rolling back table creation:", navError);
+                          await supabase.from('dining_tables').delete().eq('id', newTable.id);
+                          window.store.set('tables', currentTables);
+                          if (btn) {
+                              btn.innerHTML = '<div class="font-bold text-lg">+ Takeaway</div><div class="text-sm opacity-90 mt-2">Click to create</div>';
+                              btn.disabled = false;
+                          }
                       }
                   } else {
                       console.error(error);
@@ -415,6 +424,46 @@ export function openTableActionModal(table, openOrder, onPickTable) {
     class: 'w-full py-3 bg-slate-500 hover:bg-slate-600 text-white font-bold rounded-lg transition shadow-sm text-sm',
     onclick: () => { overlay.remove(); openViewKOTsModal(openOrder, table.name, onPickTable); }
   }, 'View All KOTs'));
+
+  // 5. FORCE DELETE (Admin/Owner Only)
+  const isAdmin = ['admin', 'owner', 'super-admin'].includes(store.state.member?.role);
+  if (isAdmin) {
+      body.appendChild(el('button', {
+        class: 'w-full py-3 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 font-bold rounded-lg transition shadow-sm text-sm mt-4',
+        onclick: async (e) => {
+            if (!confirm('Are you sure you want to permanently delete this table and all its items? This cannot be undone.')) return;
+            e.target.disabled = true;
+            e.target.textContent = 'Deleting...';
+            
+            try {
+                // Delete items, kots, and orders related to this table
+                if (openOrder && openOrder.id) {
+                    await supabase.from('order_items').delete().eq('order_id', openOrder.id);
+                    await supabase.from('kots').delete().eq('order_id', openOrder.id);
+                    await supabase.from('orders').delete().eq('id', openOrder.id);
+                }
+                
+                // Delete the table itself
+                await supabase.from('dining_tables').delete().eq('id', table.id);
+                
+                // Remove from local state
+                window.store.state.tables = window.store.state.tables.filter(t => t.id !== table.id);
+                if (window.store.state.openOrders) {
+                    window.store.state.openOrders = window.store.state.openOrders.filter(o => o.table_id !== table.id);
+                }
+                
+                if (window.toast) window.toast('Table deleted successfully', 'success');
+                overlay.remove();
+                window.dispatchEvent(new CustomEvent('floorplan:reload'));
+            } catch (err) {
+                console.error(err);
+                if (window.toast) window.toast('Failed to delete table: ' + err.message, 'error');
+                e.target.disabled = false;
+                e.target.textContent = 'Delete Table';
+            }
+        }
+      }, '🗑️ Force Delete Table'));
+  }
 
   // 4. Add Customer (White/Blue Outline)
   body.appendChild(el('button', {
