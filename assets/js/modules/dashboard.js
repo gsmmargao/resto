@@ -142,7 +142,7 @@ export async function renderDashboard(root) {
                 renderTables(root);
             }
         }
-    }, 15000);, 15000); // Check every 15 seconds
+    }, 15000); // Check every 15 seconds
 }
 
 async function refreshOpenOrders() {
